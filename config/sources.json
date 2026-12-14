@@ -1,0 +1,39 @@
+{
+  "sources": [
+    {
+      "platform": "naver_blog",
+      "blog_id": "gjwlh",
+      "label": 0,
+      "category": "finance",
+      "note": "100% 사람 작성 (미국주식)"
+    },
+    {
+      "platform": "naver_blog",
+      "blog_id": "wsw9090",
+      "label": 0,
+      "category": "travel_info",
+      "note": "100% 사람 작성 (세계여행 정보/후기 - Hard Negative)"
+    },
+    {
+      "platform": "naver_blog",
+      "blog_id": "jwj11111",
+      "label": 0,
+      "category": "travel_review",
+      "note": "100% 사람 작성 (세계여행 후기, 이모지 다수)"
+    },
+    {
+      "platform": "naver_blog",
+      "blog_id": "zerobity",
+      "label": 1,
+      "category": "tech_info",
+      "note": "100% AI 작성 (격식체/칼럼형 AI)"
+    },
+    {
+      "platform": "naver_blog",
+      "blog_id": "inppoint",
+      "label": 1,
+      "category": "policy_info",
+      "note": "100% AI 작성 (해요체 프롬프트 튜닝 AI + 구조 기호)"
+    }
+  ]
+}
