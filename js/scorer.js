@@ -4,10 +4,10 @@
  * korean_slop_killer/features.py + korean_slop_killer/model.py 와 100% 동일한 수학식/피처 추출을 수행한다.
  */
 
-const EMOJI_RE = /[\u{1F300}-\u{1FAFF}\u2600-\u27BF\u2460-\u2473]/gu;
+const EMOJI_RE = /[0-9#*]\ufe0f?\u20e3|[\u{1F300}-\u{1FAFF}\u2600-\u27BF\u2460-\u2473]/gu;
 const AI_SPECIAL_PUNCT_RE = /[「」『』‘’“”—–•▪▸▶■◆◇·ㆍ]/g;
 const EN_PAREN_RE = /\([A-Za-z][A-Za-z0-9\s\-&/]{2,}\)/g;
-const LONG_PAREN_RE = /\([^)]{12,}\)/g;
+const LONG_PAREN_RE = /\([^)]{12,}\)/gu;
 const HANGUL_WORD_RE = /[가-힣]{2,}/g;
 const JAMO_RE = /[ㅋㅎㅠㅜㄷㅇ]{2,}/g;
 const TIME_OR_URL_COLON_RE = /(?:https?:|\d{1,2}:\d{2})/g;
@@ -15,11 +15,11 @@ const NUM_TILDE_RE = /[\d월일시분원%]\s*~\s*[\d월일시분원%]/g;
 const ELLIPSIS_RE = /\.{2,}|…/g;
 
 const ENDING_REGEXES = {
-  formal: /[가-힣]+(?:습니다|ㅂ니다|입니다)[.!?]?$/,
+  formal: /(?:습니다|십시오)[.!?]?$/,
   yeyo: /[가-힣]+(?:예요|이에요|거예요)[.!?]?$/,
   colloquial: /[가-힣]+(?:거든요|잖아요|죠|네요|더라고요|더라구요|던데요|는데요|랍니다|나요|까요)[.!?]?$/,
   haeyo: /[가-힣]+(?:해요|어요|아요|워요|여요|돼요|려요|세요|져요|쳐요|봐요|줘요)[.!?]?$/,
-  plain: /[가-힣]+(?:한다|이다|된다|있다|없다|했다|됐다|왔다|갔다|본다)[.!?]?$/,
+  plain: /(?:[가-힣](?:는다|었다|았다|겠다)|[한이된있없했됐왔갔본]다)[.!?]?$/,
 };
 
 const GRAMMAR_TAIL_CHARS = new Set("다요죠까네며면고서나니지은는을를에의로와과도만께쯤든듯".split(""));
@@ -62,6 +62,7 @@ function countRegex(text, re) {
 
 function normalizeForStyle(text) {
   let s = text.replace(EMOJI_RE, " ");
+  s = s.replace(/[\ufe0e\ufe0f\u200d]/g, "");
   s = s.replace(AI_SPECIAL_PUNCT_RE, " ");
   s = s.replace(/\.{2,}|…+/g, ".");
   s = s.replace(/!+/g, ".");
@@ -76,13 +77,17 @@ function splitSentences(normText) {
   const out = [];
   for (let i = 0; i < parts.length; i++) {
     const p = parts[i].trim();
-    if (p.length >= 6) out.push(p);
+    if (codepointLength(p) >= 6) out.push(p);
   }
   return out;
 }
 
 function classifyEnding(sent) {
-  const s = sent.trim();
+  const s = sent.trim().replace(/[.!?]+$/, "");
+  // '합니다', '됩니다'의 종성 ㅂ
+  if (/[가-힣]니다$/.test(s) && (s.slice(-3).charCodeAt(0) - 0xac00) % 28 === 17) {
+    return "formal";
+  }
   const order = ["formal", "yeyo", "colloquial", "haeyo", "plain"];
   for (let i = 0; i < order.length; i++) {
     if (ENDING_REGEXES[order[i]].test(s)) return order[i];
@@ -90,9 +95,8 @@ function classifyEnding(sent) {
   return "other";
 }
 
-function extractStyleDense(rawText, spec) {
-  const norm = normalizeForStyle(rawText);
-  const nChars = Math.max(norm.length, 1);
+function extractStyleDense(norm, spec) {
+  const nChars = Math.max(codepointLength(norm), 1);
   const per100 = 100.0 / nChars;
 
   const sents = splitSentences(norm);
@@ -134,7 +138,7 @@ function extractStyleDense(rawText, spec) {
     maxRunRatio = maxRun / nSents;
   }
 
-  const sentLens = sents.map((s) => s.length);
+  const sentLens = sents.map(codepointLength);
   const avgSl = sentLens.reduce((a, b) => a + b, 0) / nSents;
   let stdSl = 0.0;
   if (sentLens.length >= 2) {
@@ -206,11 +210,13 @@ function extractStyleDense(rawText, spec) {
     Math.log1p(countPatterns(norm, spec.human_informal_patterns) * per100),
     digitRatio,
     ttr,
+    ...(spec.style_rate_groups || []).map((group) =>
+      Math.log1p(countPatterns(" " + norm, spec[group + "_patterns"]) * per100)
+    ),
   ];
 }
 
-function extractStyleSuffixTokens(rawText) {
-  const norm = normalizeForStyle(rawText);
+function extractStyleSuffixTokens(norm) {
   const tokens = [];
   const words = norm.match(HANGUL_WORD_RE) || [];
   for (let i = 0; i < words.length; i++) {
@@ -314,7 +320,64 @@ function extractEmojiFeatures(rawText, spec) {
   ];
 }
 
+// 신경망이 예측하는 다음 토큰의 로그 확률 차이를 초기화할 때 한 번만 계산한다.
+function createGrammarLM(lm, spec) {
+  const suffixes = new Map();
+  const words = new Map();
+  spec.lm_suffix_groups.forEach((group, i) => {
+    for (const s of group.split(" ")) suffixes.set(s, i + 2);
+  });
+  spec.lm_words.forEach((word, i) => words.set(word, i + 2 + spec.lm_suffix_groups.length));
+  const sizes = [...new Set(Array.from(suffixes.keys(), codepointLength))].sort((a, b) => b - a);
+  const vocab = lm.bias[0].length;
+  const ratio = new Float64Array(vocab * vocab);
+  const row = new Float64Array(vocab);
+  for (let label = 0; label < 2; label++) {
+    for (let i = 0; i < vocab; i++) {
+      const hidden = lm.hidden[label][i];
+      row.set(lm.bias[label]);
+      for (let h = 0; h < hidden.length; h++) {
+        const projection = lm.output[h];
+        for (let j = 0; j < vocab; j++) row[j] += hidden[h] * projection[j];
+      }
+      const max = Math.max(...row);
+      let sum = 0;
+      for (let j = 0; j < vocab; j++) sum += Math.exp(row[j] - max);
+      const logZ = max + Math.log(sum);
+      for (let j = 0; j < vocab; j++) ratio[i * vocab + j] += (label ? 1 : -1) * (row[j] - logZ);
+    }
+  }
+
+  return function adjustStyle(norm, style) {
+    let previous = 0;
+    let n = 0;
+    let evidence = 0;
+    for (const match of norm.matchAll(/[가-힣]+/g)) {
+      const word = match[0];
+      let token = words.get(word);
+      if (token === undefined) {
+        const length = codepointLength(word);
+        for (const size of sizes) {
+          if (size > length) continue;
+          token = suffixes.get(word.slice(-size));
+          if (token !== undefined) break;
+        }
+      }
+      token ??= 1;
+      evidence += ratio[previous * vocab + token];
+      previous = token;
+      n++;
+    }
+    if (!n) return 0;
+    evidence = (evidence + ratio[previous * vocab]) / Math.sqrt(n + 1);
+    let confidence = Math.min(1, n / lm.full_context);
+    if (!/[가-힣][.?](?: |$)/.test(norm)) confidence *= lm.fragment_weight;
+    return (style * lm.style_scale + evidence + lm.offset) * confidence;
+  };
+}
+
 export function createSlopScorer(weights) {
+  let adjustStyle;
   const vocabMap = new Map();
   if (weights.suffix_vocab) {
     for (let i = 0; i < weights.suffix_vocab.length; i++) {
@@ -328,7 +391,8 @@ export function createSlopScorer(weights) {
     const wEmoji = opts.w_emoji ?? weights.defaults.w_emoji ?? 1.0;
 
     // 1. Style dense
-    const denseRaw = extractStyleDense(text, weights.spec);
+    const norm = normalizeForStyle(text);
+    const denseRaw = extractStyleDense(norm, weights.spec);
     let logitStyle = weights.style_b;
     for (let i = 0; i < denseRaw.length; i++) {
       const z = (denseRaw[i] - weights.dense_mean[i]) / weights.dense_std[i];
@@ -337,7 +401,7 @@ export function createSlopScorer(weights) {
 
     // 2. Style suffix n-grams (optional)
     if (vocabMap.size > 0 && weights.style_suffix_w.length > 0) {
-      const toks = extractStyleSuffixTokens(text);
+      const toks = extractStyleSuffixTokens(norm);
       const counts = new Map();
       for (let i = 0; i < toks.length; i++) {
         const idx = vocabMap.get(toks[i]);
@@ -358,6 +422,23 @@ export function createSlopScorer(weights) {
           logitStyle += v * invNorm * weights.style_suffix_w[idx];
         }
       }
+    }
+
+    if (weights.grammar_lm) {
+      adjustStyle ??= createGrammarLM(weights.grammar_lm, weights.spec);
+      logitStyle = adjustStyle(norm, logitStyle);
+    }
+
+    if (opts.naver_blog) {
+      const count = splitSentences(norm).length;
+      const combined = logitStyle + 0.5 * Math.tanh((opts.blog_adapter ?? 0) / 2);
+      const weight = Math.min(1, Math.max(0, (120 - codepointLength(norm)) / 60));
+      logitStyle = count < 2 ? logitStyle + weight * (0.5 * combined - 0.45 - logitStyle)
+        : combined + 0.75 + 0.25 * Math.min(count - 2, 2);
+    }
+
+    if (!opts.naver_blog && Number.isFinite(opts.exaone)) {
+      logitStyle = (logitStyle + opts.exaone) / 2;
     }
 
     // 3. Punct channel (bias = 0)

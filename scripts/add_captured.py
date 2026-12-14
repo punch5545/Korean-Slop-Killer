@@ -9,6 +9,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from korean_slop_killer.wikidocs import normalize_capture
+
 OUT_PATH = ROOT / "data" / "custom" / "captured.jsonl"
 
 
@@ -54,7 +58,9 @@ def main() -> None:
                 if not line:
                     continue
                 try:
-                    obj = json.loads(line)
+                    obj = normalize_capture(json.loads(line))
+                    if obj is None:
+                        continue
                     existing_keys.add((str(obj.get("blog_id", "")), str(obj.get("text", "")).strip()))
                 except json.JSONDecodeError:
                     continue
@@ -82,6 +88,13 @@ def main() -> None:
             continue
         if args.label is not None:
             rec["label"] = args.label
+        try:
+            rec = normalize_capture(rec)
+        except ValueError as exc:
+            parser.error(f"{idx}행: {exc}")
+        if rec is None:
+            skipped += 1
+            continue
         if rec.get("label") not in (0, 1):
             print(f"[add_captured] {idx}행에 유효한 label(0/1)이 없습니다.", file=sys.stderr)
             sys.exit(1)

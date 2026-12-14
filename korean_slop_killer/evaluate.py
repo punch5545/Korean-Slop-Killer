@@ -10,9 +10,11 @@ from typing import Any
 import numpy as np
 
 from korean_slop_killer.model import ThreeChannelSlopModel
+from korean_slop_killer.features import STYLE_DENSE_NAMES
+from korean_slop_killer.wikidocs import normalize_capture
 
 
-def load_records(path: Path) -> list[dict[str, Any]]:
+def load_records(path: Path, *, holdout: bool = False) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     if not path.exists():
         return records
@@ -20,12 +22,14 @@ def load_records(path: Path) -> list[dict[str, Any]]:
         for line in f:
             line = line.strip()
             if line:
-                records.append(json.loads(line))
+                record = normalize_capture(json.loads(line))
+                if record is not None and record.get("wikidocs_holdout", False) == holdout:
+                    records.append(record)
     return records
 
 
-def load_all_records(data_root: Path) -> list[dict[str, Any]]:
-    """data/raw/*.jsonl 과 data/custom/*.jsonl 을 모두 병합하고 중복 문단을 제거한다."""
+def load_all_records(data_root: Path, *, holdout: bool = False) -> list[dict[str, Any]]:
+    """raw와 custom의 중복 문단을 제거하고 위키독스 검증 페이지를 학습에서 뺀다."""
     paths: list[Path] = []
     for sub in ("raw", "custom"):
         d = data_root / sub
@@ -35,7 +39,7 @@ def load_all_records(data_root: Path) -> list[dict[str, Any]]:
     merged: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for p in paths:
-        for rec in load_records(p):
+        for rec in load_records(p, holdout=holdout):
             key = (str(rec.get("blog_id", "")), str(rec.get("text", "")).strip())
             if not key[1] or key in seen:
                 continue
@@ -102,7 +106,7 @@ def evaluate_post_split(
     test_ratio: float = 0.25,
     use_suffix_ngrams: bool = True,
 ) -> dict[str, Any]:
-    """각 블로그의 최근 포스트 25%를 테스트셋으로 분리(포스트 단위 누수 방지)."""
+    """각 출처에서 입력 순서대로 앞쪽 글 25%를 평가용으로 남긴다."""
     by_blog_posts: dict[str, list[str]] = defaultdict(list)
     seen: set[tuple[str, str]] = set()
     for r in records:
@@ -151,7 +155,7 @@ def evaluate_post_split(
         results["modes"][name] = {
             "para@0.5": m50,
             "para@0.7": m70,
-            "post_top3@0.6": post_m,
+            "post_mean@0.5": post_m,
         }
 
     # 블로그별 오탐/탐지율 + 오류 샘플
@@ -161,11 +165,11 @@ def evaluate_post_split(
         idxs = [i for i, r in enumerate(test_recs) if r["blog_id"] == bid]
         if not idxs:
             continue
-        lbl = int(test_recs[idxs[0]]["label"])
+        labels = {int(test_recs[i]["label"]) for i in idxs}
         st_sc = [full_scores[i]["style_score"] for i in idxs]
         tot_sc = [full_scores[i]["score"] for i in idxs]
         per_blog[bid] = {
-            "label": lbl,
+            "label": labels.pop() if len(labels) == 1 else None,
             "n": len(idxs),
             "mean_style": float(np.mean(st_sc)),
             "mean_total": float(np.mean(tot_sc)),
@@ -212,16 +216,19 @@ def evaluate_post_split(
 
 
 def evaluate_leave_one_blog_out(
-    records: list[dict[str, Any]], use_suffix_ngrams: bool = True
+    records: list[dict[str, Any]], use_suffix_ngrams: bool = True,
+    *, test_records: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Leave-One-Blog-Out: 한 블로그를 통째로 빼고 학습한 뒤 미지 블로그에서 일반화 측정."""
-    blogs = sorted({r["blog_id"] for r in records})
+    """평가할 책이나 블로그 전체를 학습에서 빼고 해당 출처의 문단을 채점한다."""
+    if test_records is None:
+        test_records = records
+    blogs = sorted({r["blog_id"] for r in test_records})
     rows: list[dict[str, Any]] = []
 
     for held_out in blogs:
         train_recs = [r for r in records if r["blog_id"] != held_out]
-        test_recs = [r for r in records if r["blog_id"] == held_out]
-        label = int(test_recs[0]["label"])
+        test_recs = [r for r in test_records if r["blog_id"] == held_out]
+        labels = np.array([int(r["label"]) for r in test_recs])
 
         model = ThreeChannelSlopModel(use_suffix_ngrams=use_suffix_ngrams).fit(train_recs)
         res_list = [model.score_paragraph(r["text"], 1.0, 1.0, 1.0) for r in test_recs]
@@ -229,69 +236,64 @@ def evaluate_leave_one_blog_out(
         st_scores = np.array([x["style_score"] for x in res_list])
         tot_scores = np.array([x["score"] for x in res_list])
 
-        # 포스트별 상위 3개 문단 평균
-        by_post: dict[str, list[float]] = defaultdict(list)
-        by_post_style: dict[str, list[float]] = defaultdict(list)
+        # 한 출처에 두 라벨이 있어도 문단과 글의 실제 라벨로 비교한다.
+        by_post: dict[tuple[str, int], list[float]] = defaultdict(list)
+        by_post_style: dict[tuple[str, int], list[float]] = defaultdict(list)
         for r, x in zip(test_recs, res_list):
-            by_post[r["log_no"]].append(x["score"])
-            by_post_style[r["log_no"]].append(x["style_score"])
+            key = (r["log_no"], int(r["label"]))
+            by_post[key].append(x["score"])
+            by_post_style[key].append(x["style_score"])
 
-        post_tot = [float(np.mean(v)) for v in by_post.values()]
-        post_st = [float(np.mean(v)) for v in by_post_style.values()]
-
-        # 정답률 (AI면 >=0.5, Human이면 <0.5)
-        if label == 1:
-            para_acc_st = float(np.mean(st_scores >= 0.5))
-            para_acc_tot = float(np.mean(tot_scores >= 0.5))
-            post_acc_st = float(np.mean([s >= 0.5 for s in post_st]))
-            post_acc_tot = float(np.mean([s >= 0.5 for s in post_tot]))
-        else:
-            para_acc_st = float(np.mean(st_scores < 0.5))
-            para_acc_tot = float(np.mean(tot_scores < 0.5))
-            post_acc_st = float(np.mean([s < 0.5 for s in post_st]))
-            post_acc_tot = float(np.mean([s < 0.5 for s in post_tot]))
+        def post_accuracy(groups):
+            return float(np.mean([(np.mean(v) >= 0.5) == label for (_, label), v in groups.items()]))
 
         rows.append(
             {
                 "held_out_blog": held_out,
-                "true_label": "AI" if label == 1 else "HUMAN",
+                "true_label": "MIXED" if len(set(labels)) > 1 else ("AI" if labels[0] else "HUMAN"),
                 "n_paras": len(test_recs),
                 "n_posts": len(by_post),
                 "mean_style_score": round(float(np.mean(st_scores)), 3),
                 "mean_total_score": round(float(np.mean(tot_scores)), 3),
-                "para_acc_style": round(para_acc_st, 3),
-                "para_acc_total": round(para_acc_tot, 3),
-                "post_acc_style": round(post_acc_st, 3),
-                "post_acc_total": round(post_acc_tot, 3),
+                "para_acc_style": round(float(np.mean((st_scores >= 0.5) == labels)), 3),
+                "para_acc_total": round(float(np.mean((tot_scores >= 0.5) == labels)), 3),
+                "post_acc_style": round(post_accuracy(by_post_style), 3),
+                "post_acc_total": round(post_accuracy(by_post), 3),
+                "warn": compute_metrics(labels, tot_scores, threshold=0.65),
+                "block": compute_metrics(labels, tot_scores, threshold=0.80),
             }
         )
     return rows
 
 
 def print_report(data_path: Path) -> None:
-    records = load_all_records(data_path) if data_path.is_dir() else load_records(data_path)
+    loader = load_all_records if data_path.is_dir() else load_records
+    records = loader(data_path)
+    holdout = loader(data_path, holdout=True)
+    if {r["text"].strip() for r in records}.intersection(r["text"].strip() for r in holdout):
+        raise ValueError("검증용 문단이 학습 자료에도 들어 있습니다.")
     n_blogs = len({r["blog_id"] for r in records})
     n_ai = sum(1 for r in records if int(r["label"]) == 1)
     n_hu = len(records) - n_ai
     print(f"=== Loaded {len(records)} paragraphs ({n_blogs} sources: HUMAN={n_hu}, AI={n_ai}) ===")
 
     for use_suf in (False, True):
-        tag = "Dense + Suffix N-gram" if use_suf else "Dense Style Only (26 features)"
+        tag = "Dense + Suffix N-gram" if use_suf else f"Dense Style Only ({len(STYLE_DENSE_NAMES)} features)"
         print(f"\n================ [{tag}] ================")
         ps = evaluate_post_split(records, use_suffix_ngrams=use_suf)
         print(f"[1] Post-Split Eval (train={ps['n_train']}, test={ps['n_test']})")
         for mode, m in ps["modes"].items():
             p50 = m["para@0.5"]
             p70 = m["para@0.7"]
-            pm = m["post_top3@0.6"]
+            pm = m["post_mean@0.5"]
             print(
                 f"  - {mode:28s} | Para AUROC={p50['auroc']:.4f} F1@0.5={p50['f1']:.3f} "
                 f"FPR@0.7={p70['fpr']:.3f} Rec@0.7={p70['recall']:.3f} | "
-                f"Post AUROC={pm['auroc']:.4f} Acc@0.6={pm['acc']:.3f}"
+                f"Post AUROC={pm['auroc']:.4f} Acc@0.5={pm['acc']:.3f}"
             )
         print("  Per-blog test breakdown:")
         for bid, b in ps["per_blog"].items():
-            lbl = "AI   " if b["label"] == 1 else "HUMAN"
+            lbl = {0: "HUMAN", 1: "AI   ", None: "MIXED"}[b["label"]]
             print(
                 f"    {bid:10s} ({lbl}, n={b['n']:3d}): "
                 f"mean_style={b['mean_style']:.3f}, mean_total={b['mean_total']:.3f}, "
@@ -305,8 +307,18 @@ def print_report(data_path: Path) -> None:
                 f"  held_out={row['held_out_blog']:10s} ({row['true_label']:5s}) | "
                 f"mean_style={row['mean_style_score']:.3f} mean_total={row['mean_total_score']:.3f} | "
                 f"para_acc(style/tot)={row['para_acc_style']:.3f}/{row['para_acc_total']:.3f} | "
-                f"post_acc(style/tot)={row['post_acc_style']:.3f}/{row['post_acc_total']:.3f}"
+                f"post_acc(style/tot)={row['post_acc_style']:.3f}/{row['post_acc_total']:.3f} | "
+                f"errors(warn/block)={row['warn']['fp'] + row['warn']['fn']}/"
+                f"{row['block']['fp'] + row['block']['fn']} of {row['n_paras']}"
             )
+
+        if holdout:
+            checks = evaluate_leave_one_blog_out(records, use_suf, test_records=holdout)
+            print(f"  WikiDocs holdout LOBO ({len(holdout)} paragraphs, {len(checks)} books)")
+            for mode in ("warn", "block"):
+                totals = {k: sum(row[mode][k] for row in checks) for k in ("fp", "tn", "tp", "fn")}
+                print(f"    {mode}: FP={totals['fp']}/{totals['fp'] + totals['tn']} "
+                      f"TP={totals['tp']}/{totals['tp'] + totals['fn']}")
 
         if use_suf:
             print("\n[3] Hardest False Positives (사람 문단 중 순수 문체 점수 최고 TOP 5):")

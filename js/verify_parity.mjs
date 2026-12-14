@@ -16,10 +16,10 @@ let maxDiff = 0;
 let checked = 0;
 for (const item of fixture) {
   const jsRes = scorer.scoreParagraph(item.text, item.opts);
-  for (const key of ["score", "style_score", "logit_style", "logit_punct", "logit_emoji"]) {
+  for (const key of ["score", "style_score", "logit_total", "logit_style", "logit_punct", "logit_emoji"]) {
     const diff = Math.abs(jsRes[key] - item.expected[key]);
     if (diff > maxDiff) maxDiff = diff;
-    if (diff > 1e-3) {
+    if (!Number.isFinite(diff) || diff >= 1e-3) {
       console.error(`MISMATCH on #${checked} (${key}): py=${item.expected[key]}, js=${jsRes[key]}`);
       process.exit(1);
     }

@@ -1,0 +1,6 @@
+numpy>=1.26
+scipy>=1.12
+torch==2.14.1
+transformers==5.27.1
+safetensors==0.8.0
+tokenizers==0.23.3

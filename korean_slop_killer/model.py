@@ -16,11 +16,14 @@ from typing import Any
 import numpy as np
 from scipy.optimize import minimize
 
+from korean_slop_killer.language_model import GrammarLM
+
 from korean_slop_killer.features import (
     EMOJI_FEATURE_NAMES,
     FEATURE_SPEC,
     PUNCT_FEATURE_NAMES,
     STYLE_DENSE_NAMES,
+    blog_style_logit,
     extract_emoji_features,
     extract_punct_features,
     extract_style_dense,
@@ -140,10 +143,13 @@ class ThreeChannelSlopModel:
 
     max_suffix_vocab: int = 400
     min_df: int = 5
-    style_l2: float = 8.0
+    # 특정 출처에서만 보이는 드문 표현의 가중치가 커지는 현상을 줄인다.
+    style_l2: float = 80.0
     punct_l2: float = 40.0
     emoji_l2: float = 80.0
     use_suffix_ngrams: bool = True
+    use_language_model: bool = True
+    language_model: GrammarLM | None = field(default=None, init=False)
 
     # 학습 후 채워지는 파라미터
     dense_mean: np.ndarray = field(default_factory=lambda: np.zeros(len(STYLE_DENSE_NAMES)))
@@ -230,6 +236,7 @@ class ThreeChannelSlopModel:
         self.style_w, self.style_b = fit_weighted_logistic(
             X_style, y, sw, l2=self.style_l2, fit_intercept=True
         )
+        self.language_model = GrammarLM.fit(texts, y, sw) if self.use_language_model else None
 
         # 3. Punct channel (MAP around domain prior, bias=0)
         X_punct = np.array([extract_punct_features(t) for t in texts], dtype=np.float64)
@@ -260,6 +267,10 @@ class ThreeChannelSlopModel:
         w_style: float = 1.0,
         w_punct: float = 1.0,
         w_emoji: float = 1.0,
+        *,
+        naver_blog: bool = False,
+        blog_adapter: float = 0.0,
+        exaone: float | None = None,
     ) -> dict[str, Any]:
         """단일 문단에 대해 3개 채널별 로짓과 최종 확률 점수를 반환한다."""
         dense_raw = np.array(extract_style_dense(text), dtype=np.float64)
@@ -273,6 +284,12 @@ class ThreeChannelSlopModel:
             x_style = dense_norm
 
         logit_style = float(np.dot(x_style, self.style_w) + self.style_b)
+        if self.language_model is not None:
+            logit_style = self.language_model.adjust_style(text, logit_style)
+        if naver_blog:
+            logit_style = blog_style_logit(text, logit_style, blog_adapter)
+        elif exaone is not None:
+            logit_style = (logit_style + exaone) / 2
 
         x_punct = np.array(extract_punct_features(text), dtype=np.float64)
         logit_punct = float(np.dot(x_punct, self.punct_w))
@@ -317,7 +334,8 @@ class ThreeChannelSlopModel:
 
         n_dense = len(STYLE_DENSE_NAMES)
         return {
-            "version": "0.1.0",
+            "version": "0.2.0",
+            "grammar_lm": self.language_model.export() if self.language_model else None,
             "spec": FEATURE_SPEC,
             "dense_names": STYLE_DENSE_NAMES,
             "punct_names": PUNCT_FEATURE_NAMES,

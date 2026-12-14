@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -30,6 +31,9 @@ def generate_parity_fixture(data_dir: Path, out_path: Path, use_suffix_ngrams: b
         {"w_style": 1.0, "w_punct": 0.0, "w_emoji": 0.0},
         {"w_style": 1.0, "w_punct": 1.0, "w_emoji": 1.0},
         {"w_style": 1.0, "w_punct": 2.0, "w_emoji": 0.5},
+        {"naver_blog": True},
+        {"exaone": 1.25, "w_style": 0.7},
+        {"naver_blog": True, "blog_adapter": -1.2, "w_punct": 0.0, "w_emoji": 0.0},
     ]
 
     cases = []
@@ -75,8 +79,16 @@ def main() -> None:
     fixture_path = ROOT / "js" / "parity_fixture.json"
     generate_parity_fixture(data_dir, fixture_path, use_suffix_ngrams=args.with_suffix)
 
-    subprocess.run(["node", str(ROOT / "js" / "verify_parity.mjs")], check=True)
-    fixture_path.unlink(missing_ok=True)
+    try:
+        subprocess.run(["node", str(ROOT / "js" / "verify_parity.mjs")], check=True)
+    finally:
+        fixture_path.unlink(missing_ok=True)
+
+    # 저장소 밖에서 쓰는 교정 스킬도 검증을 마친 추론기와 가중치를 사용한다.
+    resources = ROOT / ".agents" / "skills" / "korean-deslop" / "resources"
+    if resources.is_dir():
+        for filename in ("scorer.js", "model_weights.json"):
+            shutil.copyfile(ROOT / "js" / filename, resources / filename)
 
 
 if __name__ == "__main__":

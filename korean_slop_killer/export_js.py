@@ -8,11 +8,12 @@ from typing import Any
 
 from korean_slop_killer.evaluate import load_all_records, load_records
 from korean_slop_killer.model import ThreeChannelSlopModel
+from korean_slop_killer.rewrite import REWRITE_SPEC
 
 USERSCRIPT_TEMPLATE = r"""// ==UserScript==
 // @name         Korean Slop Killer - 한국어 AI 말투 감지기 (v0.3)
 // @namespace    https://github.com/punch5545/Korean-Slop-Killer
-// @version      0.3.0
+// @version      0.7.0
 // @description  모든 웹사이트의 한국어 문단에서 AI 특유 말투/구두점/이모지를 분리 점수화하여 차단·흐림 처리 (프런티어 LLM 서비스 제외 + 학습 데이터 원클릭 수집)
 // @match        http://*/*
 // @match        https://*/*
@@ -61,6 +62,8 @@ USERSCRIPT_TEMPLATE = r"""// ==UserScript==
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_setClipboard
+// @grant        GM_xmlhttpRequest
+// @connect      127.0.0.1
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -118,6 +121,18 @@ USERSCRIPT_TEMPLATE = r"""// ==UserScript==
   __SCORER_BODY__
 
   const scorer = createSlopScorer(MODEL_WEIGHTS);
+  const rewriteSpec = __REWRITE_SPEC__;
+  const protectedSpan = new RegExp(rewriteSpec.protected, "gu");
+  const phraseRules = rewriteSpec.rules.map(([pattern, replacement]) => [new RegExp(pattern, "gu"), replacement]);
+
+  function rewriteParagraph(text) {
+    if (/[\ue000\ue001\n|]/u.test(text) || text.includes("```")) return text;
+    const keep = [];
+    let draft = text.replace(protectedSpan, value => "\ue000" + (keep.push(value) - 1) + "\ue001");
+    for (const [pattern, replacement] of phraseRules) draft = draft.replace(pattern, replacement);
+    draft = draft.replace(/\ue000(\d+)\ue001/gu, (_, index) => keep[Number(index)]);
+    return draft.trim() ? draft : text;
+  }
 
   const STORAGE_KEY = "ksk_settings_v2";
   const DEFAULT_SETTINGS = {
@@ -156,6 +171,7 @@ USERSCRIPT_TEMPLATE = r"""// ==UserScript==
 
   let settings = loadSettings();
   const currentHost = (window.location.hostname || "").toLowerCase();
+  const isNaverBlog = /(^|\.)blog\.naver\.com$/.test(currentHost);
   let isRendering = false;
   let lastValidGroups = [];
 
@@ -202,10 +218,10 @@ USERSCRIPT_TEMPLATE = r"""// ==UserScript==
     const seen = new Set();
     for (let i = 0; i < groups.length; i++) {
       const text = (groups[i].text || "").trim();
-      if (text.length < settings.min_chars || seen.has(text)) continue;
+      if (codepointLength(text) < settings.min_chars || seen.has(text)) continue;
       const noSpace = text.replace(/\s+/g, "");
       const hangul = (noSpace.match(/[가-힣]/g) || []).length;
-      if (hangul / Math.max(noSpace.length, 1) < 0.4) continue;
+      if (hangul / Math.max(codepointLength(noSpace), 1) < 0.4) continue;
       seen.add(text);
       lines.push(
         JSON.stringify({
@@ -302,6 +318,11 @@ USERSCRIPT_TEMPLATE = r"""// ==UserScript==
       }
       .ksk-badge-warn { background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; }
       .ksk-badge-block { background: #fee2e2; color: #991b1b; border: 1px solid #ef4444; }
+      .ksk-badge:has(details[open]) { border-radius: 8px; max-width: 100%; }
+      .ksk-badge details { display: inline-block; margin-left: 8px; vertical-align: top; }
+      .ksk-badge details[open] { display: block; margin: 6px 0; }
+      .ksk-badge details span { display: block; cursor: text; user-select: text; white-space: pre-wrap;
+        overflow-wrap: anywhere; color: #1f2937; font-size: 14px; line-height: 1.65; }
       #ksk-panel {
         position: fixed;
         right: 14px;
@@ -438,10 +459,10 @@ USERSCRIPT_TEMPLATE = r"""// ==UserScript==
       if (dup) continue;
 
       const t = (el.innerText || "").replace(/\u200b/g, "").replace(/\s+/g, " ").trim();
-      if (t.length < settings.min_chars) continue;
+      if (codepointLength(t) < settings.min_chars) continue;
       const noSpace = t.replace(/\s+/g, "");
       const hangul = (noSpace.match(/[가-힣]/g) || []).length;
-      if (hangul / Math.max(noSpace.length, 1) < 0.4) continue;
+      if (hangul / Math.max(codepointLength(noSpace), 1) < 0.4) continue;
 
       picked.add(el);
       groups.push({ nodes: [el], text: t });
@@ -461,11 +482,153 @@ USERSCRIPT_TEMPLATE = r"""// ==UserScript==
     });
   }
 
+  // 동적 페이지가 바뀌어도 본문과 채널 가중치가 같은 노드는 다시 채점하지 않는다.
+  // Only the privileged userscript can opt a site in. Never read consent from page storage.
+  const localKey = "ksk_exaone:" + location.origin;
+  const canConnect = typeof GM_xmlhttpRequest === "function" && typeof GM_getValue === "function";
+  let localEnabled = canConnect && GM_getValue(localKey, false) === true;
+  let localRows = new WeakMap();
+  let scoring = false, rewriting = false, offline = false, connected = false, retryTimer;
+  const localAllowed = () => localEnabled && settings.enabled && !isHostDisabled() &&
+    !isExcludedLlmService(location) && !!document.getElementById("ksk-local");
+
+  function localStatus() {
+    const el = document.getElementById("ksk-local-status");
+    if (!el) return;
+    el.textContent = !canConnect ? "스크립트 권한 필요" : !localEnabled ? "꺼짐" :
+      !localAllowed() ? "중지" : offline ? "연결 실패, 기본 감지 중" :
+      scoring ? "문단 검사 중" : rewriting ? "수정안 작성 중" : connected ? "연결됨" : "대기";
+  }
+
+  function requestLocal(route, texts) {
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method: "POST", url: "http://127.0.0.1:17864/" + route,
+        anonymous: true, redirect: "error", timeout: route === "score" ? 90000 : 180000,
+        headers: { "Content-Type": "application/json", "X-KSK-Local": "1" },
+        data: JSON.stringify({ profile: isNaverBlog ? "exaone-blog" : "exaone", texts }),
+        onload(response) {
+          try {
+            if (response.status !== 200) throw Error();
+            resolve(JSON.parse(response.responseText));
+          } catch (e) { reject(e); }
+        },
+        ontimeout: reject, onabort: reject, onerror: reject,
+      });
+    });
+  }
+
+  function localRow(grp) {
+    const row = localRows.get(grp.nodes[0]);
+    return row && row.text === grp.text ? row : null;
+  }
+
+  function pumpLocal() {
+    if (!localAllowed() || offline || document.hidden) return;
+    const visible = [];
+    for (const grp of lastValidGroups) {
+      if (codepointLength(grp.text) > 3000 || !grp.nodes[0].isConnected) continue;
+      const rect = grp.nodes[0].getBoundingClientRect();
+      if (rect.bottom < -200 || rect.top > innerHeight + 300) continue;
+      let row = localRow(grp);
+      if (!row) {
+        row = {text: grp.text};
+        localRows.set(grp.nodes[0], row);
+      }
+      visible.push(row);
+    }
+    if (!scoring) {
+      const batch = visible.filter(r => r.logit === undefined).slice(0, 8);
+      if (batch.length) {
+        scoring = true;
+        const cache = localRows;
+        requestLocal("score", batch.map(r => r.text)).then(({logits}) => {
+          if (!Array.isArray(logits) || logits.length !== batch.length || !logits.every(Number.isFinite)) throw Error();
+          if (cache !== localRows) return;
+          connected = true;
+          batch.forEach((row, i) => { row.logit = logits[i]; });
+        }).catch(() => {
+          if (cache !== localRows) return;
+          connected = false;
+          offline = true;
+          localRows = new WeakMap();
+          retryTimer = setTimeout(() => { offline = false; pumpLocal(); }, 15000);
+        }).finally(() => { scoring = false; scanAndRender(); });
+      }
+    }
+    if (!rewriting) {
+      const row = visible.find(r => r.logit !== undefined && r.edit && !r.done);
+      if (row) {
+        rewriting = true;
+        requestLocal("rewrite", [row.text]).then(async ({options, draft}) => {
+          if (!Array.isArray(options)) {
+            // A previous version of the bridge returns just one draft.
+            const variants = [...new Set([draft, rewriteParagraph(row.text)])]
+              .filter(t => typeof t === "string" && t.trim() && t !== row.text);
+            const {logits} = variants.length ? await requestLocal("score", variants) : {logits: []};
+            options = variants.map((text, i) => ({text, logit: logits[i], generated: text === draft}));
+          }
+          row.options = options.filter(o => typeof o.text === "string" && o.text.trim() &&
+            o.text !== row.text && Number.isFinite(o.logit));
+        }).catch(() => { row.failed = true; }).finally(() => {
+          row.done = true;
+          rewriting = false;
+          scanAndRender();
+        });
+      }
+    }
+    localStatus();
+  }
+
+  let scrollTimer;
+  window.addEventListener("scroll", () => {
+    if (!localEnabled || scrollTimer) return;
+    scrollTimer = setTimeout(() => { scrollTimer = null; pumpLocal(); }, 120);
+  }, {passive: true, capture: true});
+  window.addEventListener("resize", pumpLocal);
+  document.addEventListener("visibilitychange", pumpLocal);
+
+  const scoreCache = new WeakMap();
+  function scoreGroup(grp) {
+    const node = grp.nodes[0];
+    const row = localAllowed() && localRow(grp);
+    const logit = row ? row.logit : undefined;
+    const prev = scoreCache.get(node);
+    const { w_style, w_punct, w_emoji } = settings;
+    if (prev && prev.logit === logit && prev.text === grp.text && prev.w_style === w_style &&
+        prev.w_punct === w_punct && prev.w_emoji === w_emoji) return prev.result;
+    const result = scorer.scoreParagraph(grp.text, { ...settings, naver_blog: isNaverBlog, exaone: logit, blog_adapter: logit });
+    scoreCache.set(node, { logit, text: grp.text, w_style, w_punct, w_emoji, result });
+    return result;
+  }
+
+  function checkedEdit(grp, row, assisted, original) {
+    const rules = rewriteParagraph(grp.text);
+    if (assisted && !row.options) return null;
+    const options = assisted ? row.options : [{text: rules}];
+    let best = null;
+    for (const option of options) {
+      if (option.text === grp.text) continue;
+      const result = scorer.scoreParagraph(option.text, {...settings, naver_blog: isNaverBlog,
+        exaone: option.logit, blog_adapter: option.logit});
+      if (result.score >= original || (best && best.score <= result.score)) continue;
+      best = { ...option, score: result.score,
+        passed: result.score < Math.min(settings.threshold_warn, settings.threshold_block) };
+    }
+    return best;
+  }
+
   function scanAndRender() {
     if (isRendering) return;
     isRendering = true;
     try {
       clearAnnotations();
+      if (!localAllowed()) {
+        localRows = new WeakMap();
+        offline = connected = false;
+        clearTimeout(retryTimer);
+      }
+      localStatus();
 
       if (isExcludedLlmService(window.location)) {
         setPanelVisible(false);
@@ -476,10 +639,10 @@ USERSCRIPT_TEMPLATE = r"""// ==UserScript==
       const validGroups = [];
       for (let i = 0; i < groups.length; i++) {
         const grp = groups[i];
-        if (grp.text.length < settings.min_chars) continue;
+        if (codepointLength(grp.text) < settings.min_chars) continue;
         const noSpace = grp.text.replace(/\s+/g, "");
         const hangul = (noSpace.match(/[가-힣]/g) || []).length;
-        if (hangul / Math.max(noSpace.length, 1) < 0.4) continue;
+        if (hangul / Math.max(codepointLength(noSpace), 1) < 0.4) continue;
         validGroups.push(grp);
       }
 
@@ -497,17 +660,21 @@ USERSCRIPT_TEMPLATE = r"""// ==UserScript==
         return;
       }
 
+      const usingLocal = localAllowed();
       let totalScored = 0;
       let blockedCnt = 0;
       let sumScore = 0;
 
       validGroups.forEach((grp) => {
-        const res = scorer.scoreParagraph(grp.text, settings);
+        const res = scoreGroup(grp);
         totalScored += 1;
         sumScore += res.score;
 
         const isBlock = res.score >= settings.threshold_block;
         const isWarn = !isBlock && res.score >= settings.threshold_warn;
+        const row = usingLocal && localRow(grp);
+        const safe = !grp.nodes.some(n => n.querySelector("code, pre, a"));
+        if (row) row.edit = safe && (isBlock || isWarn) && codepointLength(grp.text) <= 600;
         if (!isBlock && !isWarn) return;
         if (isBlock) blockedCnt += 1;
 
@@ -520,7 +687,34 @@ USERSCRIPT_TEMPLATE = r"""// ==UserScript==
         const stP = (res.logit_style * settings.w_style).toFixed(2);
         const puP = (res.logit_punct * settings.w_punct).toFixed(2);
         const emP = (res.logit_emoji * settings.w_emoji).toFixed(2);
-        badge.textContent = `${isBlock ? "AI 차단" : "AI 의심"} ${pct}% (문체 ${stP} · 구두점 ${puP} · 이모지 ${emP})${isBlock ? " [클릭해 보기]" : ""}`;
+        const caption = document.createElement("span");
+        caption.textContent = `${isBlock ? "AI 차단" : "AI 의심"} ${pct}% (문체 ${stP} · 구두점 ${puP} · 이모지 ${emP})${isBlock ? " [클릭해 보기]" : ""}`;
+        badge.appendChild(caption);
+        const assisted = row && Number.isFinite(row.logit);
+        const edit = safe && (!usingLocal || assisted || offline) ? checkedEdit(grp, row, assisted, res.score) : null;
+        const draft = edit?.text ?? grp.text;
+        if (assisted) {
+          const source = document.createElement("strong");
+          source.textContent = " EXAONE" + (row.edit && !row.done ? " · 교정 중" :
+            row.failed ? " · 교정 실패" : row.done && draft === grp.text ? " · 생성 보류" : "");
+          badge.appendChild(source);
+        }
+        if (draft !== grp.text) {
+          const details = document.createElement("details");
+          const summary = document.createElement("summary");
+          const label = edit.passed ? "재검사 통과" : "점수 하락, 경고 유지";
+          const method = edit.generated ? "EXAONE" : "문구 교정";
+          summary.textContent = method + " · " + label + " " + res.score.toFixed(3) + " → " + edit.score.toFixed(3);
+          summary.title = "원문과 같은 설정으로 전체 문단을 다시 검사했습니다. 사용 전 내용을 대조하십시오.";
+          if (assisted) {
+            details.open = row.open ?? edit.passed;
+            details.addEventListener("toggle", () => { if (details.isConnected) row.open = details.open; });
+          }
+          const preview = document.createElement("span");
+          preview.textContent = draft;
+          details.append(summary, preview);
+          badge.appendChild(details);
+        }
 
         firstNode.parentNode.insertBefore(badge, firstNode);
 
@@ -534,21 +728,27 @@ USERSCRIPT_TEMPLATE = r"""// ==UserScript==
         });
 
         if (isBlock) {
-          let revealed = false;
-          const toggle = () => {
-            revealed = !revealed;
+          let revealed = !!row?.revealed;
+          const display = () => {
             grp.nodes.forEach((n) => {
               n.style.filter = revealed ? "" : "blur(5px)";
               n.style.opacity = revealed ? "" : "0.35";
             });
-            badge.textContent = `${revealed ? "AI 원문 표시중" : "AI 차단"} ${pct}% (문체 ${stP} · 구두점 ${puP} · 이모지 ${emP}) [${revealed ? "다시 숨기기" : "클릭해 보기"}]`;
+            caption.textContent = `${revealed ? "AI 원문 표시중" : "AI 차단"} ${pct}% (문체 ${stP} · 구두점 ${puP} · 이모지 ${emP}) [${revealed ? "다시 숨기기" : "클릭해 보기"}]`;
           };
-          badge.addEventListener("click", toggle);
+          if (revealed) display();
+          badge.addEventListener("click", event => {
+            if (event.target.closest("details")) return;
+            revealed = !revealed;
+            if (row) row.revealed = revealed;
+            display();
+          });
         }
       });
 
       const avg = totalScored > 0 ? Math.round((sumScore / totalScored) * 100) : 0;
       updateStats(totalScored, blockedCnt, avg, false);
+      pumpLocal();
     } finally {
       isRendering = false;
     }
@@ -586,6 +786,10 @@ USERSCRIPT_TEMPLATE = r"""// ==UserScript==
         <span id="ksk-stats" style="font-weight:400;color:#9ca3af;">준비중</span>
       </div>
       <div class="ksk-body">
+        <label><span>이 사이트에서 로컬 EXAONE 사용</span>
+          <input type="checkbox" id="ksk-local" />
+        </label>
+        <div id="ksk-local-status" style="color:#9ca3af;font-size:11px"></div>
         <label><span>문체 가중치 (w_style)</span><span id="v-style">${settings.w_style.toFixed(2)}</span></label>
         <input id="r-style" type="range" min="0" max="2" step="0.05" value="${settings.w_style}" />
 
@@ -622,6 +826,15 @@ USERSCRIPT_TEMPLATE = r"""// ==UserScript==
       </div>
     `;
     document.body.appendChild(panel);
+    const localBox = panel.querySelector("#ksk-local");
+    localBox.checked = localEnabled;
+    localBox.disabled = !canConnect;
+    localBox.addEventListener("change", event => {
+      if (!event.isTrusted) { localBox.checked = localEnabled; return; }
+      localEnabled = localBox.checked;
+      GM_setValue(localKey, localEnabled);
+      scanAndRender();
+    });
 
     const setCapMsg = (msg) => {
       const el = panel.querySelector("#ksk-cap-msg");
@@ -691,7 +904,9 @@ USERSCRIPT_TEMPLATE = r"""// ==UserScript==
   function isOwnMutation(mutations) {
     for (let i = 0; i < mutations.length; i++) {
       const m = mutations[i];
-      if (m.target && m.target.closest && m.target.closest("#ksk-panel")) continue;
+      const el = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+      if (el && el.closest("#ksk-panel, .ksk-badge")) continue;
+      if (m.type === "characterData") return false;
       const nodes = [...m.addedNodes, ...m.removedNodes];
       const hasExternal = nodes.some((n) => {
         if (n.nodeType !== 1) return true;
@@ -711,12 +926,14 @@ USERSCRIPT_TEMPLATE = r"""// ==UserScript==
   // 동적 로딩 페이지(SPA/무한스크롤) 대응 — 자체 DOM 변경은 무시
   let timer = null;
   const observer = new MutationObserver((mutations) => {
-    if (isRendering || isOwnMutation(mutations)) return;
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(scanAndRender, 700);
+    if (timer !== null || isRendering || isOwnMutation(mutations)) return;
+    timer = setTimeout(() => {
+      timer = null;
+      scanAndRender();
+    }, 200);
   });
   if (document.body) {
-    observer.observe(document.body, { childList: true, subtree: true });
+    observer.observe(document.body, { childList: true, characterData: true, subtree: true });
   }
 })();
 """
@@ -741,7 +958,8 @@ def export_model_and_userscript(
     scorer_src = scorer_js_path.read_text(encoding="utf-8")
     scorer_inline = scorer_src.replace("export function createSlopScorer", "function createSlopScorer")
 
-    userscript_src = USERSCRIPT_TEMPLATE.replace("__MODEL_WEIGHTS_JSON__", weights_json).replace(
+    template = USERSCRIPT_TEMPLATE.replace("__REWRITE_SPEC__", json.dumps(REWRITE_SPEC, ensure_ascii=False))
+    userscript_src = template.replace("__MODEL_WEIGHTS_JSON__", weights_json).replace(
         "__SCORER_BODY__", scorer_inline
     )
     userscript_out.write_text(userscript_src, encoding="utf-8")

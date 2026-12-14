@@ -5,3 +5,4 @@ __pycache__/
 data/raw/*.jsonl
 data/custom/*.jsonl
 data/processed/*.jsonl
+artifacts/

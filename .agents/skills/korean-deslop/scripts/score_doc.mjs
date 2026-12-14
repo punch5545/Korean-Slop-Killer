@@ -162,6 +162,13 @@ function detectTriggers(text) {
   checkGroup("과잉수사", spec.ai_elevated_patterns);
   checkGroup("메타화법", spec.ai_meta_patterns);
   checkGroup("직역형태소", spec.ai_geosieyo_patterns);
+  // 기술 문서에서 흔한 어구도 표시하되 금지 표현으로 취급하지 않는다.
+  const groupLabels = { negation: "부정", reference: "앞뒤 참조", walkthrough: "실습과 예시", evidence: "근거와 확인" };
+  const padded = " " + text;
+  for (const group of spec.style_rate_groups || []) {
+    const matches = spec[group + "_patterns"].filter((p) => padded.includes(p));
+    if (matches.length) hits.push(`${groupLabels[group]}: ${matches.slice(0, 4).map((p) => p.trim()).join(", ")}`);
+  }
 
   const punctHits = [];
   if (/[—–]/.test(text)) punctHits.push("—/–");
@@ -196,11 +203,13 @@ const rawText = opts.stdin
 
 const rawParas = extractParagraphs(rawText);
 const results = [];
+const codepointLength = (text) => Array.from(text).length;
 
 for (const p of rawParas) {
   const noSpace = p.text.replace(/\s+/g, "");
   const hangul = (noSpace.match(/[가-힣]/g) || []).length;
-  const hangulRatio = hangul / Math.max(noSpace.length, 1);
+  const hangulRatio = hangul / Math.max(codepointLength(noSpace), 1);
+  const length = codepointLength(p.text);
 
   // 구조화 이모지나 장식 구두점, 금지 규칙 위반이 들어간 짧은 문장/소제목도 잡아내기 위해,
   // 기본 50자 이상 또는 (5자 이상 & 표면 슬롭/규칙 위반 감지)를 진단 대상에 포함
@@ -209,14 +218,14 @@ for (const p of rawParas) {
   const hasSurfaceSlop = res.logit_punct > 0.1 || res.logit_emoji > 0.1;
   const hasRuleViolation = ruleViolations.length > 0;
   if (hangulRatio < 0.4) continue;
-  if (p.text.length < opts.minChars && !(p.text.length >= 5 && (hasSurfaceSlop || hasRuleViolation))) {
+  if (length < opts.minChars && !(length >= 5 && (hasSurfaceSlop || hasRuleViolation))) {
     continue;
   }
 
   results.push({
     startLine: p.startLine,
     endLine: p.endLine,
-    len: p.text.length,
+    len: length,
     score: res.score,
     style_score: res.style_score,
     logit_style: res.logit_style,
